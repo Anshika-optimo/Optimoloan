@@ -49,3 +49,7 @@ Thumbs.db
 # Session files
 *.session
 chat_history.json
+
+# Sensitive files
+config.py
+agent_config.py

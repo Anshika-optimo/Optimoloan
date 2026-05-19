@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(claude mcp:*)",
+      "Bash(chmod:*)",
+      "Bash(python agent.py:*)",
+      "Bash(python:*)",
+      "Bash(ls:*)",
+      "Bash(pkill:*)",
+      "Bash(python3 *)"
+    ]
+  }
+}
