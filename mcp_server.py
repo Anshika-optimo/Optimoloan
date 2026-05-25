@@ -71,6 +71,12 @@ logging.basicConfig(
 log = logging.getLogger("los.mcp")
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Project root — directory that contains this file.
+# Used by get_documentation to locate README.md and .claude/skills/.
+# ─────────────────────────────────────────────────────────────────────────────
+_PROJECT_ROOT = Path(__file__).parent
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Connection pool
 #
 # tools/db.py declares `_connection_pool = None` but never initialises it —
@@ -139,12 +145,53 @@ def _connection():
 # ─────────────────────────────────────────────────────────────────────────────
 # FastMCP server
 #
-# `instructions=SYSTEM_PROMPT` injects the full business-rules prompt from
-# agent_config.py into the MCP protocol — Claude reads it before deciding
-# which tools to call, giving Claude.ai the same quality baseline as the
-# terminal agent.
+# `instructions=_MCP_SYSTEM_PROMPT` injects the full business-rules prompt
+# (SYSTEM_PROMPT from agent_config.py) PLUS mandatory pre-flight tool-call
+# instructions into the MCP protocol.  Claude reads this before deciding which
+# tools to call, giving Claude.ai the same quality baseline as the terminal
+# agent — and forcing it to always load skills + docs before answering.
 # ─────────────────────────────────────────────────────────────────────────────
-mcp = FastMCP("los-db", instructions=SYSTEM_PROMPT)
+
+# ── CHANGE 2: Mandatory pre-flight instructions ───────────────────────────
+# Appended to SYSTEM_PROMPT so agent_config.py is never modified.
+# Claude must call get_documentation in this exact order before every answer.
+_MCP_MANDATORY_PREAMBLE = """
+
+## ══════════════════════════════════════════════════════════════════
+## MANDATORY PRE-FLIGHT — DO THIS BEFORE ANSWERING ANY QUESTION
+## ══════════════════════════════════════════════════════════════════
+
+Before answering ANY question, you MUST always call these tools first
+in this exact order:
+
+1. get_documentation("skills")
+   → Loads ALL skill files: SQL querying rules, output-formatting
+     standards, business-logic validation, and requirement-analysis
+     guides.  These contain mandatory SQL transformations that are NOT
+     visible from the schema alone.
+   → Call this FIRST for every query, without exception.
+
+2. get_documentation("readme")
+   → Loads the project README: schema overview, setup context, and
+     high-level data model description.
+   → Call this SECOND for every query, without exception.
+
+3. get_documentation("los001")
+   → Call this IF the question involves inquiries, funnel data,
+     lead counts, conversion rates, channel analysis, branch
+     performance, or anything from los001_inquiry_report.
+
+4. get_documentation("los016")
+   → Call this IF the question involves disbursals, tranche data,
+     sanctioned amounts, underwriting pipeline, or anything from
+     los016_disbursal_report.
+
+Never skip this pre-flight step.  Even for simple questions.
+"""
+
+_MCP_SYSTEM_PROMPT = SYSTEM_PROMPT + _MCP_MANDATORY_PREAMBLE
+
+mcp = FastMCP("los-db", instructions=_MCP_SYSTEM_PROMPT)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -596,23 +643,34 @@ async def run_read_only_query(query: str, limit: int = 100) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Tool 5 — get_documentation  (NEW — does not exist in the terminal agent)
+# Tool 5 — get_documentation  (expanded — CHANGE 1 + CHANGE 3)
 #
-# Why this is needed
-# ------------------
-# The terminal agent (agent.py) relies on ./documentations/ being present on
-# the local filesystem.  Claude.ai has no filesystem access, so without this
-# tool the web-interface agent is forced to rely only on the compressed
-# summary in SYSTEM_PROMPT.  This tool gives Claude.ai the full 300-line
-# column registry, all 14 quirk entries (Q-LOS-01 … Q-LOS-14), lifecycle
-# diagrams, and sentinel-value notes — at query time, not just at load time.
+# Now supports four source types:
+#
+#   A) "readme" / "overview"
+#        → reads README.md from the project root
+#
+#   B) "skills"
+#        → reads ALL .md files under .claude/skills/ and returns them
+#          concatenated with --- separators so Claude sees every skill
+#          in one call
+#
+#   C) individual skill name  (e.g. "querying-los-data")
+#        → reads all .md files inside that one skill sub-folder only
+#
+#   D) table documentation  (original behaviour, unchanged)
+#        → "los001" / "los001_inquiry_report" / "los.los001_inquiry_report"
+#          → documentations/los001_inquiry_report_documentation.md
+#        → "los016" / "los016_disbursal_report" / "reports.los016_disbursal_report"
+#          → documentations/los016_disbursal_report.md
+#
+# Logging (CHANGE 3): every call emits a prominent banner showing exactly
+# which file(s) were read and how many characters were returned.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Explicit map: normalised table name (lower-case, with or without schema)
-# → documentation filename under the DOCUMENTATION_PATH directory.
-# Extend this dict as more tables get documentation files.
+# Explicit map: normalised key → filename inside DOCUMENTATION_PATH
 _DOC_MAP: dict[str, str] = {
-    # los schema
+    # los schema — full names and schema-qualified names
     "los001_inquiry_report":           "los001_inquiry_report_documentation.md",
     "los.los001_inquiry_report":       "los001_inquiry_report_documentation.md",
     # reports schema
@@ -620,81 +678,216 @@ _DOC_MAP: dict[str, str] = {
     "reports.los016_disbursal_report": "los016_disbursal_report.md",
 }
 
+# Short-alias map: "los001" → canonical key in _DOC_MAP
+_DOC_ALIAS_MAP: dict[str, str] = {
+    "los001": "los001_inquiry_report",
+    "los016": "los016_disbursal_report",
+}
+
+# Resolved path to .claude/skills/ relative to the project root
+_SKILLS_ROOT = _PROJECT_ROOT / ".claude" / "skills"
+
 
 @mcp.tool()
 async def get_documentation(table_name: str) -> str:
     """
-    Return the full markdown documentation for a LOS table.
+    Return full markdown documentation for a LOS table, the project README,
+    or all skill guides — depending on the argument passed.
 
-    Documentation covers:
-      • Business purpose and grain (one row per what?)
-      • Full column registry with types, nullability, and LLM instructions
-      • Known data quirks with severity ratings (Q-LOS-01 … Q-LOS-14)
-      • Lifecycle / state-machine diagrams
-      • Critical filters, sentinel values, and NULL-column blocklist
-      • Mutation pattern, batch-refresh behaviour, and retention rules
+    ── Special keywords ──────────────────────────────────────────────────────
+      "readme"   / "overview"
+          Returns README.md (project overview, schema summary, quick-start).
 
-    Always call this before writing complex queries against
-    los001_inquiry_report or los016_disbursal_report — the quirk registry
-    contains mandatory transformations that are invisible from the schema.
+      "skills"
+          Returns ALL skill .md files under .claude/skills/ concatenated into
+          one response.  Always call this before writing any SQL query — the
+          skills contain mandatory column transformations and output rules.
 
-    Supported tables (with or without schema prefix):
-      los001_inquiry_report        /  los.los001_inquiry_report
-      los016_disbursal_report      /  reports.los016_disbursal_report
+      "<skill-name>"   e.g. "querying-los-data", "formatting-los-output"
+          Returns all .md files for that specific skill folder only.
+
+    ── Table documentation ───────────────────────────────────────────────────
+      "los001"  /  "los001_inquiry_report"  /  "los.los001_inquiry_report"
+          Full column registry, 14 quirk entries, lifecycle diagram, and
+          NULL-column blocklist for the inquiry / funnel table.
+
+      "los016"  /  "los016_disbursal_report"  /  "reports.los016_disbursal_report"
+          Full column registry, stage-status map, and retention rules for
+          the disbursal / underwriting pipeline table.
+
+    Always call get_documentation("skills") and get_documentation("readme")
+    before answering any question.
 
     Args:
-        table_name: Table name, with or without schema prefix
+        table_name: Keyword ("readme", "skills", a skill name) or table name
     """
     t0 = time.perf_counter()
     raw = (table_name or "").strip()
     key = raw.lower()
-    log.info("[get_documentation] invoked  table=%r", raw)
 
+    # ── CHANGE 3: prominent entry banner ─────────────────────────────────
+    log.info("[get_documentation] ══════════════════════════════════════")
+    log.info("[get_documentation] CALLED  arg=%r", raw)
+
+    # ════════════════════════════════════════════════════════════════════
+    # Case A — README / overview
+    # ════════════════════════════════════════════════════════════════════
+    if key in ("readme", "overview"):
+        readme_file = _PROJECT_ROOT / "README.md"
+        if not readme_file.exists():
+            elapsed = time.perf_counter() - t0
+            log.warning(
+                "[get_documentation] ✗ README.md not found at %s  %.3fs",
+                readme_file, elapsed,
+            )
+            return f"README.md not found at: {readme_file}"
+
+        content = readme_file.read_text(encoding="utf-8")
+        elapsed = time.perf_counter() - t0
+        log.info(
+            "[get_documentation] ✓ FILE  README.md  |  %d chars  |  %.3fs",
+            len(content), elapsed,
+        )
+        log.info("[get_documentation] ══════════════════════════════════════")
+        return content
+
+    # ════════════════════════════════════════════════════════════════════
+    # Case B — ALL skills combined
+    # ════════════════════════════════════════════════════════════════════
+    if key == "skills":
+        if not _SKILLS_ROOT.exists():
+            elapsed = time.perf_counter() - t0
+            log.warning(
+                "[get_documentation] ✗ skills dir not found: %s  %.3fs",
+                _SKILLS_ROOT, elapsed,
+            )
+            return f"Skills directory not found: {_SKILLS_ROOT}"
+
+        parts: list[str] = []
+        total_chars = 0
+        for skill_dir in sorted(_SKILLS_ROOT.iterdir()):
+            if not skill_dir.is_dir():
+                continue
+            for md_file in sorted(skill_dir.glob("*.md")):
+                content = md_file.read_text(encoding="utf-8")
+                rel = md_file.relative_to(_PROJECT_ROOT)
+                parts.append(f"# Source: {rel}\n\n{content}")
+                total_chars += len(content)
+                log.info(
+                    "[get_documentation]   ✓ FILE  %s  |  %d chars",
+                    rel, len(content),
+                )
+
+        if not parts:
+            elapsed = time.perf_counter() - t0
+            log.warning(
+                "[get_documentation] ✗ no .md files found under %s  %.3fs",
+                _SKILLS_ROOT, elapsed,
+            )
+            return f"No skill .md files found under {_SKILLS_ROOT}"
+
+        combined = "\n\n---\n\n".join(parts)
+        elapsed = time.perf_counter() - t0
+        log.info(
+            "[get_documentation] ✓ SKILLS TOTAL  %d files  |  %d chars  |  %.3fs",
+            len(parts), total_chars, elapsed,
+        )
+        log.info("[get_documentation] ══════════════════════════════════════")
+        return combined
+
+    # ════════════════════════════════════════════════════════════════════
+    # Case C — individual skill folder match
+    # ════════════════════════════════════════════════════════════════════
+    if _SKILLS_ROOT.exists():
+        for skill_dir in sorted(_SKILLS_ROOT.iterdir()):
+            if not skill_dir.is_dir():
+                continue
+            # Match if the key appears anywhere in the folder name
+            if key in skill_dir.name.lower():
+                parts = []
+                total_chars = 0
+                for md_file in sorted(skill_dir.glob("*.md")):
+                    content = md_file.read_text(encoding="utf-8")
+                    rel = md_file.relative_to(_PROJECT_ROOT)
+                    parts.append(f"# Source: {rel}\n\n{content}")
+                    total_chars += len(content)
+                    log.info(
+                        "[get_documentation]   ✓ FILE  %s  |  %d chars",
+                        rel, len(content),
+                    )
+                if parts:
+                    combined = "\n\n---\n\n".join(parts)
+                    elapsed = time.perf_counter() - t0
+                    log.info(
+                        "[get_documentation] ✓ SKILL '%s'  %d files  |  %d chars  |  %.3fs",
+                        skill_dir.name, len(parts), total_chars, elapsed,
+                    )
+                    log.info("[get_documentation] ══════════════════════════════════════")
+                    return combined
+
+    # ════════════════════════════════════════════════════════════════════
+    # Case D — table documentation (original behaviour, preserved exactly)
+    # ════════════════════════════════════════════════════════════════════
     doc_root = Path(get_documentation_path())
 
-    # ── 1. Explicit map lookup ────────────────────────────────────────────
-    filename = _DOC_MAP.get(key)
+    # Resolve short alias first: "los001" → "los001_inquiry_report"
+    resolved_key = _DOC_ALIAS_MAP.get(key, key)
 
-    # ── 2. Strip schema prefix and try bare table name ────────────────────
+    # 1. Explicit map lookup
+    filename = _DOC_MAP.get(resolved_key)
+
+    # 2. Strip schema prefix and retry (e.g. "los.los001_inquiry_report" → bare)
     if filename is None:
-        bare = key.split(".")[-1]
+        bare = resolved_key.split(".")[-1]
         filename = _DOC_MAP.get(bare)
 
-    # ── 3. Fuzzy scan — any .md file whose stem contains the bare name ────
+    # 3. Fuzzy scan — any .md in doc_root whose stem contains the bare name
     if filename is None and doc_root.exists():
+        bare_key = key.split(".")[-1]
         for f in sorted(doc_root.iterdir()):
-            if f.suffix == ".md" and bare in f.stem.lower():
+            if f.suffix == ".md" and bare_key in f.stem.lower():
                 filename = f.name
                 log.info("[get_documentation] fuzzy matched → %s", filename)
                 break
 
-    # ── 4. Not found — return helpful error with available files ──────────
+    # 4. Not found anywhere — return helpful error listing all sources
     if filename is None:
-        available = (
+        available_docs = (
             [f.name for f in sorted(doc_root.iterdir()) if f.suffix == ".md"]
             if doc_root.exists() else []
         )
+        available_skills = (
+            [d.name for d in sorted(_SKILLS_ROOT.iterdir()) if d.is_dir()]
+            if _SKILLS_ROOT.exists() else []
+        )
         elapsed = time.perf_counter() - t0
-        log.warning("[get_documentation] no doc found for %r  %.3fs", raw, elapsed)
+        log.warning(
+            "[get_documentation] ✗ no doc found for %r  %.3fs", raw, elapsed,
+        )
+        log.info("[get_documentation] ══════════════════════════════════════")
         return (
-            f"No documentation found for table: {raw!r}\n\n"
-            f"**Available documentation files:** "
-            f"{', '.join(available) if available else 'none found'}\n\n"
-            f"**Documentation root:** {doc_root.resolve()}\n\n"
-            "You can still inspect the table schema with describe_table."
+            f"No documentation found for: {raw!r}\n\n"
+            f"**Available table docs:** "
+            f"{', '.join(available_docs) if available_docs else 'none'}\n\n"
+            f"**Available skill folders:** "
+            f"{', '.join(available_skills) if available_skills else 'none'}\n\n"
+            f"**Special keywords:** readme, overview, skills\n\n"
+            "You can still inspect the live table schema with describe_table."
         )
 
     doc_file = doc_root / filename
     if not doc_file.exists():
-        log.error("[get_documentation] file missing on disk: %s", doc_file)
+        log.error("[get_documentation] ✗ file missing on disk: %s", doc_file)
+        log.info("[get_documentation] ══════════════════════════════════════")
         return f"Documentation file not found on disk: {doc_file}"
 
     content = doc_file.read_text(encoding="utf-8")
     elapsed = time.perf_counter() - t0
     log.info(
-        "[get_documentation] served %s  %d chars  %.3fs",
+        "[get_documentation] ✓ FILE  %s  |  %d chars  |  %.3fs",
         filename, len(content), elapsed,
     )
+    log.info("[get_documentation] ══════════════════════════════════════")
     return content
 
 
@@ -874,6 +1067,11 @@ if __name__ == "__main__":
     log.info("  Health URL  : http://localhost:%d/health", port)
     log.info("  Tools       : discover_schema, list_tables, describe_table,")
     log.info("                run_read_only_query, get_documentation")
+    log.info("  get_documentation sources:")
+    log.info("    readme / overview → README.md")
+    log.info("    skills            → ALL .claude/skills/**/*.md")
+    log.info("    <skill-name>      → .claude/skills/<name>/*.md")
+    log.info("    los001 / los016   → documentations/*.md  (table docs)")
     log.info("  Transport   : SSE — GET /sse opens stream, POST /sse delivers messages")
     log.info("=" * 64)
 
